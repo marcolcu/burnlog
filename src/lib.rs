@@ -1,5 +1,6 @@
 //! Library entry point for the burnlog CLI.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -37,6 +38,9 @@ enum Command {
         /// Remove extra whitespace from the output.
         #[arg(long)]
         compact: bool,
+        /// Group whole sessions by their earliest observed date in UTC.
+        #[arg(long, value_enum, conflicts_with_all = ["all", "session_id"])]
+        summary: Option<SummaryPeriod>,
     },
 }
 
@@ -46,10 +50,18 @@ enum LogSource {
     Codex,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SummaryPeriod {
+    Daily,
+    Weekly,
+}
+
 struct SessionSummary {
     session_id: String,
     report: analyze::SessionReport,
     parse_stats: source::claude_code::ParseStats,
+    daily: Option<String>,
+    weekly: Option<String>,
 }
 
 pub fn run() -> Result<()> {
@@ -60,7 +72,8 @@ pub fn run() -> Result<()> {
             session_id,
             json,
             compact,
-        } => run_report(source, all, session_id.as_deref(), json, compact),
+            summary,
+        } => run_report(source, all, session_id.as_deref(), json, compact, summary),
     }
 }
 
@@ -70,6 +83,7 @@ fn run_report(
     selected_id: Option<&str>,
     json: bool,
     compact: bool,
+    summary: Option<SummaryPeriod>,
 ) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let paths = match source {
@@ -90,6 +104,77 @@ fn run_report(
         .iter()
         .map(|path| parse_session(path, source))
         .collect::<Result<Vec<_>>>()?;
+    if let Some(period) = summary {
+        let mut groups = BTreeMap::<String, render::SummaryRow>::new();
+        let source_name = match source {
+            LogSource::Claude => "claude",
+            LogSource::Codex => "codex",
+        };
+        for session in &sessions {
+            let key = match period {
+                SummaryPeriod::Daily => &session.daily,
+                SummaryPeriod::Weekly => &session.weekly,
+            }
+            .as_deref()
+            .unwrap_or("unknown")
+            .to_owned();
+            let row = groups
+                .entry(key.clone())
+                .or_insert_with(|| render::SummaryRow {
+                    period: key,
+                    source: source_name,
+                    sessions: 0,
+                    input: None,
+                    output: None,
+                    cache_read: None,
+                    cache_write: None,
+                    incomplete: false,
+                });
+            row.sessions += 1;
+            let stats = &session.parse_stats;
+            let totals = &session.report.token_totals;
+            for (sum, value, count) in [
+                (&mut row.input, totals.input, stats.usage_input),
+                (&mut row.output, totals.output, stats.usage_output),
+                (
+                    &mut row.cache_read,
+                    totals.cache_read,
+                    stats.usage_cache_read,
+                ),
+                (
+                    &mut row.cache_write,
+                    totals.cache_write,
+                    stats.usage_cache_write,
+                ),
+            ] {
+                if count > 0 {
+                    *sum = Some(sum.unwrap_or(0) + value);
+                }
+                if count < stats.usage_messages || stats.usage_messages == 0 {
+                    row.incomplete = true;
+                }
+            }
+            row.incomplete |= stats.cache_write_unavailable
+                || stats.usage_mixed_sources
+                || stats.unparsed > 0
+                || stats.usage_coverage_basis == Some("response_records");
+        }
+        let rows: Vec<_> = groups.into_values().collect();
+        if json {
+            let value = render::summary_json(&rows);
+            println!(
+                "{}",
+                if compact {
+                    serde_json::to_string(&value)?
+                } else {
+                    serde_json::to_string_pretty(&value)?
+                }
+            );
+        } else {
+            println!("{}", render::summary_table(&rows));
+        }
+        return Ok(());
+    }
     if all {
         sessions.sort_by_key(|session| std::cmp::Reverse(total_tokens(&session.report)));
     } else if let Some(session_id) = selected_id {
@@ -163,6 +248,8 @@ fn parse_session(path: &PathBuf, source: LogSource) -> Result<SessionSummary> {
         })
         .unwrap_or_else(|| "unknown".to_owned());
     let mut report = analyze::analyze(&events);
+    let daily = analyze::session_period(&events, false);
+    let weekly = analyze::session_period(&events, true);
     if stats.session_id_count > 1 {
         report.resumed_session = analyze::ResumeStatus::Yes;
     }
@@ -170,6 +257,8 @@ fn parse_session(path: &PathBuf, source: LogSource) -> Result<SessionSummary> {
         session_id,
         report,
         parse_stats: stats,
+        daily,
+        weekly,
     })
 }
 

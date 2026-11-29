@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.6] - 2026-11-29
+
+- Group session token totals by day or week using the earliest observed UTC timestamp.
+- Keep unavailable usage and incomplete coverage visible in summaries.
+
 ## [0.1.5] - 2026-11-29
 
 - Label supported Codex exec tool references without exposing their contents.

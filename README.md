@@ -35,6 +35,15 @@ burnlog report --source codex --json
 burnlog report --source claude --all --json --compact
 ```
 
+Use `--summary daily` or `--summary weekly` to group all sessions for the current project by date. Each session is assigned to the UTC date of its earliest valid timestamp; weekly summaries use Monday as the first day of the week. Sessions without a valid timestamp appear under `unknown`. These totals attribute the session's full usage to that one date or week, not usage recorded separately for each day. Add `--json` for machine-readable summary output:
+
+```sh
+burnlog report --summary daily
+burnlog report --source codex --summary weekly --json
+```
+
+Summary coverage follows the selected source's report limits. Incomplete usage remains incomplete; grouping does not estimate missing tokens.
+
 Claude Code sessions are discovered under `~/.claude/projects`. Set `BURNLOG_CLAUDE_PROJECTS_DIR` to use a different projects directory. Codex sessions are discovered under `$CODEX_HOME/sessions`, or `~/.codex/sessions` when `CODEX_HOME` is unset. Codex archived sessions are not included.
 
 ## Report limits

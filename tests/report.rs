@@ -63,6 +63,32 @@ fn project_with_sessions() -> tempfile::TempDir {
     temp
 }
 
+fn project_with_timed_sessions(sessions: &[(&str, &str, u64)]) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("workspace");
+    fs::create_dir_all(&cwd).unwrap();
+    let projects = temp.path().join("projects");
+    let project_dir = projects.join(
+        cwd.canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .replace('/', "-"),
+    );
+    fs::create_dir_all(&project_dir).unwrap();
+    for (session_id, timestamp, input_tokens) in sessions {
+        let timestamp = if timestamp.is_empty() {
+            String::new()
+        } else {
+            format!(",\"timestamp\":\"{timestamp}\"")
+        };
+        let record = format!(
+            "{{\"type\":\"assistant\",\"sessionId\":\"{session_id}\"{timestamp},\"message\":{{\"id\":\"message-{session_id}\",\"content\":[],\"usage\":{{\"input_tokens\":{input_tokens},\"output_tokens\":2,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}}}}}}\n"
+        );
+        fs::write(project_dir.join(format!("{session_id}.jsonl")), record).unwrap();
+    }
+    temp
+}
+
 fn command(temp: &Path) -> assert_cmd::Command {
     let cwd = temp.join("workspace");
     let projects = temp.join("projects");
@@ -173,6 +199,78 @@ fn report_all_sorts_sessions_by_total_tokens_descending() {
             .windows(2)
             .all(|pair| total_tokens(&pair[0]) >= total_tokens(&pair[1]))
     );
+}
+
+#[test]
+fn daily_summary_groups_sessions_by_utc_start_date_and_keeps_unknown_dates() {
+    let temp = project_with_timed_sessions(&[
+        ("offset", "2026-01-05T00:30:00+02:00", 10),
+        ("same-day", "2026-01-04T19:00:00Z", 20),
+        ("next-day", "2026-01-05T00:00:00Z", 30),
+        ("unknown", "", 40),
+    ]);
+    let output = command(temp.path())
+        .args(["report", "--summary", "daily", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summaries: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let summaries = summaries.as_array().unwrap();
+    let by_period: std::collections::BTreeMap<_, _> = summaries
+        .iter()
+        .map(|summary| (summary["period"].as_str().unwrap(), summary))
+        .collect();
+    assert_eq!(by_period["2026-01-04"]["sessions"], 2);
+    assert_eq!(by_period["2026-01-04"]["token_totals"]["input"], 30);
+    assert_eq!(by_period["2026-01-05"]["sessions"], 1);
+    assert_eq!(by_period["2026-01-05"]["token_totals"]["input"], 30);
+    assert_eq!(by_period["unknown"]["sessions"], 1);
+    assert_eq!(by_period["unknown"]["token_totals"]["input"], 40);
+    assert_eq!(by_period["2026-01-04"]["source"], "claude");
+}
+
+#[test]
+fn weekly_summary_uses_monday_utc_weeks_and_table_shows_aggregate() {
+    let temp = project_with_timed_sessions(&[
+        ("sunday", "2026-01-04T23:59:00Z", 10),
+        ("monday", "2026-01-05T00:00:00Z", 20),
+    ]);
+    let output = command(temp.path())
+        .args(["report", "--summary", "weekly", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summaries: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let summaries = summaries.as_array().unwrap();
+    assert!(summaries.iter().any(|summary| {
+        summary["period"] == "2025-12-29"
+            && summary["sessions"] == 1
+            && summary["token_totals"]["input"] == 10
+    }));
+    assert!(summaries.iter().any(|summary| {
+        summary["period"] == "2026-01-05"
+            && summary["sessions"] == 1
+            && summary["token_totals"]["input"] == 20
+    }));
+
+    let output = command(temp.path())
+        .args(["report", "--summary", "weekly"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let table = String::from_utf8(output.stdout).unwrap();
+    assert!(table.contains("2025-12-29"));
+    assert!(table.contains("2026-01-05"));
+    assert!(table.contains("10"));
+    assert!(table.contains("20"));
 }
 
 #[test]

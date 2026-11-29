@@ -5,6 +5,72 @@ use serde_json::{Value, json};
 use crate::analyze::{SessionReport, TOP_TOOL_RESULT_LIMIT};
 use crate::source::claude_code::ParseStats;
 
+/// Aggregated session totals for a calendar period.
+pub struct SummaryRow {
+    pub period: String,
+    pub source: &'static str,
+    pub sessions: usize,
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub incomplete: bool,
+}
+
+pub fn summary_json(rows: &[SummaryRow]) -> Value {
+    Value::Array(
+        rows.iter()
+            .map(|row| {
+                json!({
+                    "period": row.period,
+                    "source": row.source,
+                    "sessions": row.sessions,
+                    "token_totals": {
+                        "input": row.input,
+                        "output": row.output,
+                        "cache_read": row.cache_read,
+                        "cache_write": row.cache_write,
+                    },
+                    "incomplete": row.incomplete,
+                })
+            })
+            .collect(),
+    )
+}
+
+pub fn summary_table(rows: &[SummaryRow]) -> String {
+    let mut lines = vec![
+        "SUMMARY (whole-session totals grouped by earliest observed timestamp, UTC; weeks start Monday)".to_owned(),
+        "Period | Source | Sessions | Input | Output | Cache read | Cache write".to_owned(),
+    ];
+    for row in rows {
+        lines.push(format!(
+            "{} | {} | {} | {} | {} | {} | {}{}",
+            row.period,
+            row.source,
+            format_number(row.sessions as u64),
+            display_option(row.input),
+            display_option(row.output),
+            display_option(row.cache_read),
+            display_option(row.cache_write),
+            if row.incomplete {
+                " (usage incomplete)"
+            } else {
+                ""
+            },
+        ));
+    }
+    if rows.iter().any(|row| row.period == "unknown") {
+        lines.push("unknown: sessions with no valid timestamp".to_owned());
+    }
+    if rows.iter().any(|row| row.incomplete) {
+        lines.push(
+            "Usage totals include only observed values; coverage may be incomplete".to_owned(),
+        );
+    }
+    lines.join("\n")
+}
+
 pub fn json_value(session_id: &str, report: &SessionReport, stats: ParseStats) -> Value {
     json!({
         "session_id": session_id,

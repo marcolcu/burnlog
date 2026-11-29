@@ -255,6 +255,22 @@ pub fn analyze(events: &[Event]) -> SessionReport {
     report
 }
 
+/// Return the UTC calendar period containing the session's earliest valid event.
+/// Weekly periods start on Monday and are represented by that date.
+pub fn session_period(events: &[Event], weekly: bool) -> Option<String> {
+    let seconds = events
+        .iter()
+        .filter_map(|event| event.timestamp.as_deref().and_then(timestamp_seconds))
+        .min()?;
+    let mut days = seconds.div_euclid(86_400);
+    if weekly {
+        let weekday_from_monday = (days + 3).rem_euclid(7);
+        days -= weekday_from_monday;
+    }
+    let (year, month, day) = civil_from_days(days);
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
 fn repeated(values: BTreeMap<String, usize>) -> Vec<RepeatedRead> {
     values
         .into_iter()
@@ -269,7 +285,12 @@ fn timestamp_seconds(timestamp: &str) -> Option<i64> {
     let year = date.next()?.parse::<i64>().ok()?;
     let month = date.next()?.parse::<i64>().ok()?;
     let day = date.next()?.parse::<i64>().ok()?;
-    if date.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if date.next().is_some()
+        || !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+    {
         return None;
     }
     let (clock, offset) = if let Some(clock) = time.strip_suffix('Z') {
@@ -306,6 +327,34 @@ fn timestamp_seconds(timestamp: &str) -> Option<i64> {
         (era * 146_097 + day_of_era - 719_468) * 86_400 + hour * 3600 + minute * 60 + second
             - offset,
     )
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year.rem_euclid(4) == 0
+            && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0) =>
+        {
+            29
+        }
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year, month, day)
 }
 
 fn context_snapshots(contexts: &BTreeMap<usize, u64>) -> [Option<u64>; 3] {
@@ -430,5 +479,38 @@ mod tests {
         assert_eq!(report.active_seconds, Some(299));
         assert_eq!(report.top_tool_results.len(), TOP_TOOL_RESULT_LIMIT);
         assert_eq!(report.top_tool_results[0].size, 12);
+    }
+
+    #[test]
+    fn session_period_uses_earliest_valid_timestamp_in_utc() {
+        let mut first = event(EventKind::UserPrompt, 1);
+        first.timestamp = Some("2026-01-05T00:30:00+02:00".to_owned());
+        let mut later = event(EventKind::AssistantMessage, 2);
+        later.timestamp = Some("2026-01-04T23:45:00Z".to_owned());
+        let events = [later, first];
+        assert_eq!(
+            session_period(&events, false).as_deref(),
+            Some("2026-01-04")
+        );
+        assert_eq!(session_period(&events, true).as_deref(), Some("2025-12-29"));
+    }
+
+    #[test]
+    fn session_period_skips_invalid_calendar_dates() {
+        let mut invalid = event(EventKind::UserPrompt, 1);
+        invalid.timestamp = Some("2026-02-29T12:00:00Z".to_owned());
+        let mut valid = event(EventKind::UserPrompt, 2);
+        valid.timestamp = Some("2024-02-29T12:00:00Z".to_owned());
+        assert_eq!(
+            session_period(&[invalid, valid], false).as_deref(),
+            Some("2024-02-29")
+        );
+    }
+
+    #[test]
+    fn malformed_timestamp_cannot_overflow() {
+        let mut item = event(EventKind::UserPrompt, 1);
+        item.timestamp = Some("9223372036854775807-01-01T00:00:00Z".to_owned());
+        assert_eq!(session_period(&[item], false), None);
     }
 }
