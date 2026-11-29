@@ -134,7 +134,7 @@ pub fn table(session_id: &str, report: &SessionReport, stats: ParseStats, compac
     ));
     if stats.usage_mixed_sources {
         lines.push(
-            "  Mixed usage formats: totals use response records only and may omit earlier usage"
+            "  Mixed usage formats: totals use response records only; snapshot may overlap response records; earlier usage and full coverage are unknown"
                 .to_owned(),
         );
     }

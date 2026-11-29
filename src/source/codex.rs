@@ -233,7 +233,14 @@ pub fn parse<R: BufRead>(reader: R) -> io::Result<(Vec<Event>, ParseStats)> {
 
 fn codex_tool_label(name: &str, payload: &Value) -> Option<String> {
     match name {
-        "exec" => Some("tool execution".to_owned()),
+        "exec" => {
+            let label = payload
+                .get("input")
+                .and_then(Value::as_str)
+                .and_then(exec_reference_label)
+                .unwrap_or("tool execution");
+            Some(label.to_owned())
+        }
         "exec_command" | "shell_command" | "shell" => {
             let arguments = payload
                 .get("arguments")
@@ -265,6 +272,72 @@ fn codex_tool_label(name: &str, payload: &Value) -> Option<String> {
                 .unwrap_or("shell command");
             Some(label.to_owned())
         }
+        _ => None,
+    }
+}
+
+fn exec_reference_label(source: &str) -> Option<&'static str> {
+    let statements = split_exec_statements(source)?;
+    let mut shell = false;
+    let mut patch = false;
+    for statement in statements {
+        match exec_single_reference_label(statement)? {
+            "shell reference" => shell = true,
+            "patch reference" => patch = true,
+            _ => return None,
+        }
+    }
+    match (shell, patch) {
+        (true, true) => Some("mixed reference"),
+        (true, false) => Some("shell reference"),
+        (false, true) => Some("patch reference"),
+        (false, false) => None,
+    }
+}
+
+fn split_exec_statements(source: &str) -> Option<Vec<&str>> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in source.bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b';' {
+            let statement = source.get(start..index)?.trim();
+            if statement.is_empty() {
+                return None;
+            }
+            statements.push(statement);
+            start = index + 1;
+        }
+    }
+    if in_string || escaped {
+        return None;
+    }
+    let tail = source.get(start..)?.trim();
+    if !tail.is_empty() {
+        statements.push(tail);
+    }
+    (!statements.is_empty()).then_some(statements)
+}
+
+fn exec_single_reference_label(source: &str) -> Option<&'static str> {
+    let source = source.trim();
+    let call = source.strip_prefix("await tools.")?.strip_suffix(')')?;
+    let (name, argument) = call.split_once('(')?;
+    let value = serde_json::from_str::<Value>(argument).ok()?;
+    match name {
+        "exec_command" if value.is_object() => Some("shell reference"),
+        "apply_patch" if value.is_string() => Some("patch reference"),
         _ => None,
     }
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.5] - 2026-11-29
+
+- Label supported Codex exec tool references without exposing their contents.
+- Clarify token coverage when Codex usage formats overlap.
+
 ## [0.1.1] - 2026-11-27
 
 - Count tool calls per block while deduplicating usage by assistant `message.id`; estimate linked result sizes from text length.

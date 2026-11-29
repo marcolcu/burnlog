@@ -3,6 +3,77 @@ use std::io::Cursor;
 use burnlog::{analyze::analyze, source::codex::parse};
 
 #[test]
+fn exec_labels_only_unambiguous_static_tool_references() {
+    for (code, expected) in [
+        (
+            r#"await tools.exec_command({"cmd":"secret /private/path"})"#,
+            "shell reference",
+        ),
+        (
+            r#"await tools.exec_command({}); await tools.exec_command({"cmd":"x;y"})"#,
+            "shell reference",
+        ),
+        (
+            r#"await tools.apply_patch("secret patch")"#,
+            "patch reference",
+        ),
+        (
+            r#"await tools.exec_command({}); await tools.apply_patch("secret patch")"#,
+            "mixed reference",
+        ),
+        (
+            r#"await tools.apply_patch("x"); await tools.exec_command({})"#,
+            "mixed reference",
+        ),
+        (r#"// await tools.exec_command({})"#, "tool execution"),
+        (r#""await tools.exec_command({})""#, "tool execution"),
+        (
+            r#"if (false) await tools.exec_command({})"#,
+            "tool execution",
+        ),
+        (r#"await tools["exec_command"]({})"#, "tool execution"),
+        (
+            r#"await tools.exec_command({}); await tools.apply_patch("x")"#,
+            "mixed reference",
+        ),
+        (
+            r#"await tools.exec_command({"cmd": broken})"#,
+            "tool execution",
+        ),
+        (r#"await tools.exec_command({cmd: "x"})"#, "tool execution"),
+        (
+            r#"await tools.exec_command({}); /* secret */ await tools.apply_patch("x")"#,
+            "tool execution",
+        ),
+        (
+            r#"await tools.exec_command({}); await tools.unknown({})"#,
+            "tool execution",
+        ),
+        (r#"await tools.unknown({})"#, "tool execution"),
+    ] {
+        let call = serde_json::json!({"type":"response_item", "payload":{
+            "type":"custom_tool_call", "name":"exec", "call_id":"a", "input":code
+        }});
+        let output = serde_json::json!({"type":"response_item", "payload":{
+            "type":"custom_tool_call_output", "call_id":"a", "output":"private result"
+        }});
+        let (events, stats) = parse(Cursor::new(format!("{call}\n{output}"))).unwrap();
+        let report = analyze(&events);
+        assert_eq!(
+            report.top_tool_results[0].label.as_deref(),
+            Some(expected),
+            "{code}"
+        );
+        let table = burnlog::render::table("synthetic", &report, stats.clone(), false);
+        let json = burnlog::render::json_value("synthetic", &report, stats).to_string();
+        for secret in ["secret", "private", "/private/path"] {
+            assert!(!table.contains(secret));
+            assert!(!json.contains(secret));
+        }
+    }
+}
+
+#[test]
 fn shell_tool_result_labels_expose_only_known_command_names() {
     let input = r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"a","arguments":"{\"cmd\":\"rg secret /private/path\"}"}}
 {"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"private result"}}
@@ -109,9 +180,14 @@ fn response_usage_records_are_deduplicated_and_preferred_to_snapshots() {
     let report = analyze(&events);
     let json = burnlog::render::json_value("synthetic", &report, stats.clone());
     assert_eq!(json["usage_coverage_basis"], "response_records");
+    assert_eq!(json["token_totals"]["input"], 100);
+    assert_eq!(json["token_totals"]["cache_read"], 50);
+    assert_eq!(json["token_totals"]["output"], 10);
+    assert_eq!(json["usage_mixed_sources"], true);
     assert!(
-        burnlog::render::table("synthetic", &report, stats, false)
-            .contains("coverage of all responses is unknown")
+        burnlog::render::table("synthetic", &report, stats, false).contains(
+            "snapshot may overlap response records; earlier usage and full coverage are unknown"
+        )
     );
 }
 
@@ -192,4 +268,105 @@ fn cli_selects_codex_sessions_for_current_project() {
     assert_eq!(value["session_id"], "synthetic");
     assert_eq!(value["token_totals"]["input"], 6);
     assert!(value["token_totals"]["cache_write"].is_null());
+}
+
+#[test]
+fn cli_codex_reports_static_reference_labels_without_leaking_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("private-project-path");
+    let sessions = temp.path().join("codex/sessions/2026/01/01");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut records =
+        vec![serde_json::json!({"type":"session_meta","payload":{"id":"synthetic","cwd":project}})];
+    for (call_id, code, output) in [
+        (
+            "shell",
+            r#"await tools.exec_command({"cmd":"secret-command /private/path"})"#,
+            "private result",
+        ),
+        (
+            "patch",
+            r#"await tools.apply_patch("secret patch")"#,
+            "private result",
+        ),
+        (
+            "mixed",
+            r#"await tools.exec_command({}); await tools.apply_patch("secret")"#,
+            "private result",
+        ),
+        (
+            "fallback",
+            r#"if (false) await tools.exec_command({})"#,
+            "private result",
+        ),
+    ] {
+        records.push(serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":call_id,"input":code}}));
+        records.push(serde_json::json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":call_id,"output":output}}));
+    }
+    let input = records
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(sessions.join("rollout.jsonl"), input).unwrap();
+
+    let table = assert_cmd::cargo::cargo_bin_cmd!("burnlog")
+        .current_dir(&project)
+        .env("CODEX_HOME", temp.path().join("codex"))
+        .args(["report", "--source", "codex"])
+        .output()
+        .unwrap();
+    assert!(table.status.success());
+    let table = String::from_utf8(table.stdout).unwrap();
+    for label in [
+        "shell reference",
+        "patch reference",
+        "mixed reference",
+        "tool execution",
+        "tokens (est.)",
+    ] {
+        assert!(table.contains(label), "{label}");
+    }
+    let json = assert_cmd::cargo::cargo_bin_cmd!("burnlog")
+        .current_dir(&project)
+        .env("CODEX_HOME", temp.path().join("codex"))
+        .args(["report", "--source", "codex", "--json"])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let json_text = String::from_utf8(json.stdout).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    let labels: Vec<_> = value["top_tool_results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    for label in [
+        "shell reference",
+        "patch reference",
+        "mixed reference",
+        "tool execution",
+    ] {
+        assert!(labels.contains(&label), "{label}");
+    }
+    assert!(
+        value["top_tool_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["estimated"] == true)
+    );
+    for secret in [
+        "secret",
+        "private",
+        "private-project-path",
+        "/private/path",
+        "exec_command",
+        "apply_patch",
+    ] {
+        assert!(!table.contains(secret), "table leaked {secret}");
+        assert!(!json_text.contains(secret), "json leaked {secret}");
+    }
 }
